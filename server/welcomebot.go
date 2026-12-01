@@ -330,7 +330,7 @@ func (p *Plugin) joinChannel(action *Action, channelName string) {
 
 	channel, err := p.API.GetChannelByName(action.Context.TeamID, channelName, false)
 	if err != nil {
-		p.API.LogError("failed to get channel, continuing to the next channel", "channel_name", channelName, "user_id", action.Context.UserID)
+		p.API.LogError("failed to get channel, continuing to the next channel", "channel_name", channelName, "user_id", action.Context.UserID, "error", err.Error())
 		return
 	}
 
@@ -338,6 +338,17 @@ func (p *Plugin) joinChannel(action *Action, channelName string) {
 }
 
 func (p *Plugin) joinAllPublicChannels(action *Action) {
+	user, appErr := p.API.GetUser(action.Context.UserID)
+	if appErr != nil {
+		p.API.LogError("Failed to get user", "user_id", action.Context.UserID, "error", appErr.Error())
+		return
+	}
+
+	if user.IsGuest() {
+		p.API.LogInfo("Not adding guest user to all public channels", "user_id", user.Id, "team_id", action.Context.TeamID)
+		return
+	}
+
 	for page := defaultPage; ; page++ {
 		channels, appErr := p.API.GetPublicChannelsForTeam(action.Context.TeamID, page, defaultPerPage)
 		if appErr != nil {
@@ -345,12 +356,12 @@ func (p *Plugin) joinAllPublicChannels(action *Action) {
 			return
 		}
 
-		if len(channels) == 0 {
-			return
-		}
-
 		for _, channel := range channels {
 			p.addUserToChannel(action, channel)
+		}
+
+		if len(channels) < defaultPerPage {
+			return
 		}
 	}
 }
@@ -363,8 +374,12 @@ func (p *Plugin) addUserToChannel(action *Action, channel *model.Channel) {
 		return
 	}
 
+	if _, appErr := p.API.GetChannelMember(channel.Id, action.Context.UserID); appErr == nil {
+		return
+	}
+
 	if _, err := p.API.AddChannelMember(channel.Id, action.Context.UserID); err != nil {
-		p.API.LogError("Couldn't add user to the channel, continuing to next channel", "user_id", action.Context.UserID, "channel_id", channel.Id)
+		p.API.LogError("Couldn't add user to the channel, continuing to next channel", "user_id", action.Context.UserID, "channel_id", channel.Id, "error", err.Error())
 		return
 	}
 
