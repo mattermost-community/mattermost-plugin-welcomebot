@@ -11,6 +11,11 @@ import (
 	"github.com/pkg/errors"
 )
 
+const (
+	defaultPerPage = 100
+	defaultPage    = 0
+)
+
 func (p *Plugin) constructMessageTemplate(userID, teamID string) *MessageTemplate {
 	data := &MessageTemplate{}
 	var err *model.AppError
@@ -147,19 +152,6 @@ func (p *Plugin) renderWelcomeMessage(messageTemplate MessageTemplate, configMes
 	actionButtons := make([]*model.PostAction, 0)
 
 	for _, configAction := range configMessage.Actions {
-		if configAction.ActionType == actionTypeAutomatic {
-			action := &Action{}
-			action.UserID = messageTemplate.User.Id
-			action.Context = &ActionContext{}
-			action.Context.TeamID = messageTemplate.Team.Id
-			action.Context.UserID = messageTemplate.User.Id
-			action.Context.Action = "automatic"
-
-			for _, channelName := range configAction.ChannelsAddedTo {
-				p.joinChannel(action, channelName)
-			}
-		}
-
 		if configAction.ActionType == actionTypeButton {
 			actionButton := &model.PostAction{
 				Name: configAction.ActionDisplayName,
@@ -209,6 +201,8 @@ func (p *Plugin) processWelcomeMessage(messageTemplate MessageTemplate, configMe
 		p.API.LogWarn(`Site url is set to localhost or 127.0.0.1.  For this to work properly you must also set "AllowedUntrustedInternalConnections": "127.0.0.1" in config.json`)
 	}
 
+	p.runAutomaticActions(messageTemplate, configMessage)
+
 	post, err := p.renderWelcomeMessage(messageTemplate, configMessage)
 	if err != nil {
 		p.API.LogError(
@@ -227,6 +221,25 @@ func (p *Plugin) processWelcomeMessage(messageTemplate MessageTemplate, configMe
 			"user_id", post.UserId,
 			"err", err.Error(),
 		)
+	}
+}
+
+func (p *Plugin) runAutomaticActions(messageTemplate MessageTemplate, configMessage ConfigMessage) {
+	for _, configAction := range configMessage.Actions {
+		if configAction.ActionType != actionTypeAutomatic {
+			continue
+		}
+
+		action := &Action{}
+		action.UserID = messageTemplate.User.Id
+		action.Context = &ActionContext{}
+		action.Context.TeamID = messageTemplate.Team.Id
+		action.Context.UserID = messageTemplate.User.Id
+		action.Context.Action = "automatic"
+
+		for _, channelName := range configAction.ChannelsAddedTo {
+			p.joinChannel(action, channelName)
+		}
 	}
 }
 
@@ -310,12 +323,50 @@ func (p *Plugin) processActionMessage(messageTemplate MessageTemplate, action *A
 }
 
 func (p *Plugin) joinChannel(action *Action, channelName string) {
-	channel, err := p.API.GetChannelByName(action.Context.TeamID, channelName, false)
-	if err != nil {
-		p.API.LogError("failed to get channel, continuing to the next channel", "channel_name", channelName, "user_id", action.Context.UserID)
+	if channelName == "*" {
+		p.joinAllPublicChannels(action)
 		return
 	}
 
+	channel, err := p.API.GetChannelByName(action.Context.TeamID, channelName, false)
+	if err != nil {
+		p.API.LogError("failed to get channel, continuing to the next channel", "channel_name", channelName, "user_id", action.Context.UserID, "error", err.Error())
+		return
+	}
+
+	p.addUserToChannel(action, channel)
+}
+
+func (p *Plugin) joinAllPublicChannels(action *Action) {
+	user, appErr := p.API.GetUser(action.Context.UserID)
+	if appErr != nil {
+		p.API.LogError("Failed to get user", "user_id", action.Context.UserID, "error", appErr.Error())
+		return
+	}
+
+	if user.IsGuest() {
+		p.API.LogInfo("Not adding guest user to all public channels", "user_id", user.Id, "team_id", action.Context.TeamID)
+		return
+	}
+
+	for page := defaultPage; ; page++ {
+		channels, appErr := p.API.GetPublicChannelsForTeam(action.Context.TeamID, page, defaultPerPage)
+		if appErr != nil {
+			p.API.LogError("Failed to get all the public channels for the team", "team_id", action.Context.TeamID, "error", appErr.Error())
+			return
+		}
+
+		for _, channel := range channels {
+			p.addUserToChannel(action, channel)
+		}
+
+		if len(channels) < defaultPerPage {
+			return
+		}
+	}
+}
+
+func (p *Plugin) addUserToChannel(action *Action, channel *model.Channel) {
 	// Channel welcomes are only supported for open channels — skip the add
 	// entirely so auto-join config cannot accidentally welcome users into
 	// private, direct, or group channels regardless of KV store contents.
@@ -323,8 +374,12 @@ func (p *Plugin) joinChannel(action *Action, channelName string) {
 		return
 	}
 
+	if _, appErr := p.API.GetChannelMember(channel.Id, action.Context.UserID); appErr == nil {
+		return
+	}
+
 	if _, err := p.API.AddChannelMember(channel.Id, action.Context.UserID); err != nil {
-		p.API.LogError("Couldn't add user to the channel, continuing to next channel", "user_id", action.Context.UserID, "channel_id", channel.Id)
+		p.API.LogError("Couldn't add user to the channel, continuing to next channel", "user_id", action.Context.UserID, "channel_id", channel.Id, "error", err.Error())
 		return
 	}
 
