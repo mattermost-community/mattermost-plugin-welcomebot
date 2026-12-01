@@ -61,7 +61,7 @@ func (p *Plugin) ServeHTTP(c *plugin.Context, w http.ResponseWriter, r *http.Req
 			if data.Team.Name == wm.TeamName {
 				for _, ac := range wm.Actions {
 					if ac.ActionName == action.Context.Action {
-						p.processActionMessage(*data, action, *ac)
+						go p.processActionMessage(*data, action, *ac)
 						p.encodeEphemeralMessage(w, "")
 						return
 					}

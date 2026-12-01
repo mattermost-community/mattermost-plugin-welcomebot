@@ -108,19 +108,6 @@ func (p *Plugin) renderWelcomeMessage(messageTemplate MessageTemplate, configMes
 	actionButtons := make([]*model.PostAction, 0)
 
 	for _, configAction := range configMessage.Actions {
-		if configAction.ActionType == actionTypeAutomatic {
-			action := &Action{}
-			action.UserID = messageTemplate.User.Id
-			action.Context = &ActionContext{}
-			action.Context.TeamID = messageTemplate.Team.Id
-			action.Context.UserID = messageTemplate.User.Id
-			action.Context.Action = "automatic"
-
-			for _, channelName := range configAction.ChannelsAddedTo {
-				p.joinChannel(action, channelName)
-			}
-		}
-
 		if configAction.ActionType == actionTypeButton {
 			actionButton := &model.PostAction{
 				Name: configAction.ActionDisplayName,
@@ -190,6 +177,8 @@ func (p *Plugin) processWelcomeMessage(messageTemplate MessageTemplate, configMe
 		p.API.LogWarn(`Site url is set to localhost or 127.0.0.1.  For this to work properly you must also set "AllowedUntrustedInternalConnections": "127.0.0.1" in config.json`)
 	}
 
+	p.runAutomaticActions(messageTemplate, configMessage)
+
 	post := p.renderWelcomeMessage(messageTemplate, configMessage)
 	post.ChannelId = messageTemplate.DirectMessage.Id
 
@@ -199,6 +188,25 @@ func (p *Plugin) processWelcomeMessage(messageTemplate MessageTemplate, configMe
 			"user_id", post.UserId,
 			"err", err.Error(),
 		)
+	}
+}
+
+func (p *Plugin) runAutomaticActions(messageTemplate MessageTemplate, configMessage ConfigMessage) {
+	for _, configAction := range configMessage.Actions {
+		if configAction.ActionType != actionTypeAutomatic {
+			continue
+		}
+
+		action := &Action{}
+		action.UserID = messageTemplate.User.Id
+		action.Context = &ActionContext{}
+		action.Context.TeamID = messageTemplate.Team.Id
+		action.Context.UserID = messageTemplate.User.Id
+		action.Context.Action = "automatic"
+
+		for _, channelName := range configAction.ChannelsAddedTo {
+			p.joinChannel(action, channelName)
+		}
 	}
 }
 
@@ -236,7 +244,6 @@ func (p *Plugin) joinChannel(action *Action, channelName string) {
 	if channelName == "*" {
 		page := defaultPage
 		for {
-			// Adding user to all the public channels when channel name is '*' (i.e. all)
 			channels, err := p.client.Channel.ListPublicChannelsForTeam(action.Context.TeamID, page, defaultPerPage)
 			if err != nil {
 				p.client.Log.Error("Failed to get all the public channels for the team", "team_id", action.Context.TeamID, "error", err.Error())
@@ -249,8 +256,8 @@ func (p *Plugin) joinChannel(action *Action, channelName string) {
 
 			for _, channel := range channels {
 				if _, err := p.client.Channel.AddMember(channel.Id, action.Context.UserID); err != nil {
-					p.client.Log.Error("Couldn't add user to the channel", "user_id", action.Context.UserID, "channel_id", channel.Id, "error", err.Error())
-					return
+					p.client.Log.Error("Couldn't add user to the channel, continuing to next channel", "user_id", action.Context.UserID, "channel_id", channel.Id, "error", err.Error())
+					continue
 				}
 			}
 			page++
