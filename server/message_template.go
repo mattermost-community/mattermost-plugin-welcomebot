@@ -1,6 +1,6 @@
 package main
 
-import "github.com/mattermost/mattermost-server/v6/model"
+import "github.com/mattermost/mattermost/server/public/model"
 
 // MessageTemplate represents all the data that can be used in the template for a welcomebot message
 type MessageTemplate struct {
@@ -10,4 +10,5 @@ type MessageTemplate struct {
 	Townsquare      *model.Channel
 	DirectMessage   *model.Channel
 	UserDisplayName string
+	SiteURL         string
 }

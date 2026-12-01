@@ -4,14 +4,35 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/mattermost/mattermost-server/v6/model"
-	"github.com/mattermost/mattermost-server/v6/plugin"
-	"github.com/mattermost/mattermost-server/v6/shared/mlog"
+	"github.com/mattermost/mattermost/server/public/model"
+	"github.com/mattermost/mattermost/server/public/plugin"
+	"github.com/mattermost/mattermost/server/public/shared/mlog"
 )
+
+// UserHasBeenCreated is invoked after a user was created.
+func (p *Plugin) UserHasBeenCreated(_ *plugin.Context, user *model.User) {
+	data, err := p.newGlobalMessageTemplate(user)
+	if err != nil {
+		p.API.LogError("Unable to get global message template data", "UserID", user.Id, "Error", err.Error())
+		return
+	}
+
+	for _, message := range p.getWelcomeMessages() {
+		if user.IsGuest() && !message.IncludeGuests {
+			continue
+		}
+
+		if !message.isGlobal() {
+			continue
+		}
+
+		go p.processGlobalWelcomeMessage(*data, *message)
+	}
+}
 
 // UserHasJoinedTeam is invoked after the membership has been committed to the database. If
 // actor is not nil, the user was added to the team by the actor.
-func (p *Plugin) UserHasJoinedTeam(c *plugin.Context, teamMember *model.TeamMember, actor *model.User) {
+func (p *Plugin) UserHasJoinedTeam(_ *plugin.Context, teamMember *model.TeamMember, _ *model.User) {
 	data := p.constructMessageTemplate(teamMember.UserId, teamMember.TeamId)
 	if data == nil {
 		return
@@ -22,7 +43,7 @@ func (p *Plugin) UserHasJoinedTeam(c *plugin.Context, teamMember *model.TeamMemb
 			continue
 		}
 
-		if message.TeamName == data.Team.Name {
+		if message.TeamName == data.Team.Name && !message.isGlobal() {
 			go p.processWelcomeMessage(*data, *message)
 		}
 	}
@@ -31,15 +52,15 @@ func (p *Plugin) UserHasJoinedTeam(c *plugin.Context, teamMember *model.TeamMemb
 // UserHasJoinedChannel is invoked after the membership has been committed to
 // the database. If actor is not nil, the user was invited to the channel by
 // the actor.
-func (p *Plugin) UserHasJoinedChannel(c *plugin.Context, channelMember *model.ChannelMember, _ *model.User) {
+func (p *Plugin) UserHasJoinedChannel(_ *plugin.Context, channelMember *model.ChannelMember, actor *model.User) {
 	if channelInfo, appErr := p.API.GetChannel(channelMember.ChannelId); appErr != nil {
 		mlog.Error(
-			"error occurred while checking the type of the chanel",
+			"error occurred while checking the type of the channel",
 			mlog.String("channelId", channelMember.ChannelId),
 			mlog.Err(appErr),
 		)
 		return
-	} else if channelInfo.Type == model.ChannelTypePrivate {
+	} else if channelInfo.Type != model.ChannelTypeOpen {
 		return
 	}
 
@@ -59,36 +80,27 @@ func (p *Plugin) UserHasJoinedChannel(c *plugin.Context, channelMember *model.Ch
 		return
 	}
 
-	dmChannel, err := p.API.GetDirectChannel(channelMember.UserId, p.botUserID)
-	if err != nil {
-		mlog.Error(
-			"error occurred while creating direct channel to the user",
-			mlog.String("UserId", channelMember.UserId),
-			mlog.Err(err),
-		)
+	// actor == nil means the join was triggered by a plugin API call (AddChannelMember).
+	// In that case joinChannel handles the ephemeral directly — skip here to avoid
+	// double delivery. Only send from this hook when a real user triggered the join
+	// (self-join: actor == user, or admin-add: actor is a different user).
+	if actor == nil {
 		return
 	}
 
-	// We send a DM and an opportunistic ephemeral message to the channel. See
-	// the discussion at the link below for more details:
-	// https://github.com/mattermost/mattermost-plugin-welcomebot/pull/31#issuecomment-611691023
-	postDM := &model.Post{
-		UserId:    p.botUserID,
-		ChannelId: dmChannel.Id,
-		Message:   string(data),
-	}
-	if _, appErr := p.API.CreatePost(postDM); appErr != nil {
-		mlog.Error("failed to post welcome message to the channel",
-			mlog.String("channelId", dmChannel.Id),
-			mlog.Err(appErr),
-		)
-	}
-
-	postChannel := &model.Post{
+	// Send the welcome as a best-effort ephemeral post after a short delay.
+	// Ephemerals are delivered to the active client session and are not persisted
+	// server-side, so users can still miss them depending on client state/timing.
+	// The delay gives the client a better chance to render the channel before the
+	// post is sent.
+	delay := p.getChannelWelcomeAutoJoinDelay()
+	post := &model.Post{
 		UserId:    p.botUserID,
 		ChannelId: channelMember.ChannelId,
 		Message:   string(data),
 	}
-	time.Sleep(1 * time.Second)
-	_ = p.API.SendEphemeralPost(channelMember.UserId, postChannel)
+	go func() {
+		time.Sleep(delay)
+		_ = p.API.SendEphemeralPost(channelMember.UserId, post)
+	}()
 }

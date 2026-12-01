@@ -7,7 +7,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/mattermost/mattermost-server/v6/model"
+	"github.com/mattermost/mattermost/server/public/model"
+	"github.com/pkg/errors"
 )
 
 const (
@@ -46,8 +47,23 @@ func (p *Plugin) constructMessageTemplate(userID, teamID string) *MessageTemplat
 	}
 
 	data.UserDisplayName = data.User.GetDisplayName(model.ShowNicknameFullName)
+	data.SiteURL = p.getSiteURL()
 
 	return data
+}
+
+func (p *Plugin) newGlobalMessageTemplate(user *model.User) (*MessageTemplate, error) {
+	directMessage, appErr := p.API.GetDirectChannel(user.Id, p.botUserID)
+	if appErr != nil {
+		return nil, errors.Wrap(appErr, "failed to query direct message channel")
+	}
+
+	return &MessageTemplate{
+		User:            user,
+		DirectMessage:   directMessage,
+		UserDisplayName: user.GetDisplayName(model.ShowNicknameFullName),
+		SiteURL:         p.getSiteURL(),
+	}, nil
 }
 
 func (p *Plugin) getSiteURL() string {
@@ -87,6 +103,7 @@ func (p *Plugin) newSampleMessageTemplate(teamName string, userID string) (*Mess
 	}
 
 	data.UserDisplayName = data.User.GetDisplayName(model.ShowNicknameFullName)
+	data.SiteURL = p.getSiteURL()
 
 	return data, nil
 }
@@ -97,14 +114,41 @@ func (p *Plugin) previewWelcomeMessage(teamName string, args *model.CommandArgs,
 		return err
 	}
 
-	post := p.renderWelcomeMessage(*messageTemplate, configMessage)
+	post, err := p.renderWelcomeMessage(*messageTemplate, configMessage)
+	if err != nil {
+		return err
+	}
 	post.ChannelId = args.ChannelId
 	_ = p.API.SendEphemeralPost(args.UserId, post)
 
 	return nil
 }
 
-func (p *Plugin) renderWelcomeMessage(messageTemplate MessageTemplate, configMessage ConfigMessage) *model.Post {
+func renderTemplate(name string, lines []string, data any) (string, error) {
+	tmpl, err := template.New(name).Parse(strings.Join(lines, "\n"))
+	if err != nil {
+		return "", fmt.Errorf("failed to parse %s template: %w", name, err)
+	}
+
+	var buf bytes.Buffer
+	if err := tmpl.Execute(&buf, data); err != nil {
+		return "", fmt.Errorf("failed to execute %s template: %w", name, err)
+	}
+
+	return buf.String(), nil
+}
+
+func (p *Plugin) renderWelcomeMessage(messageTemplate MessageTemplate, configMessage ConfigMessage) (*model.Post, error) {
+	message, err := renderTemplate(templateNameResponse, configMessage.Message, messageTemplate)
+	if err != nil {
+		return nil, err
+	}
+
+	attachMessage, err := renderTemplate("AttachmentResponse", configMessage.AttachmentMessage, messageTemplate)
+	if err != nil {
+		return nil, err
+	}
+
 	actionButtons := make([]*model.PostAction, 0)
 
 	for _, configAction := range configMessage.Actions {
@@ -117,7 +161,7 @@ func (p *Plugin) renderWelcomeMessage(messageTemplate MessageTemplate, configMes
 						"team_id": messageTemplate.Team.Id,
 						"user_id": messageTemplate.User.Id,
 					},
-					URL: fmt.Sprintf("%v/plugins/%v/addchannels", p.getSiteURL(), manifest.ID),
+					URL: fmt.Sprintf("%v/plugins/%v/addchannels", p.getSiteURL(), manifest.Id),
 				},
 			}
 
@@ -125,34 +169,14 @@ func (p *Plugin) renderWelcomeMessage(messageTemplate MessageTemplate, configMes
 		}
 	}
 
-	tmpMsg, _ := template.New("Response").Parse(strings.Join(configMessage.Message, "\n"))
-	var message bytes.Buffer
-	err := tmpMsg.Execute(&message, messageTemplate)
-	if err != nil {
-		p.API.LogError(
-			"Failed to execute message template",
-			"err", err.Error(),
-		)
-	}
-
 	post := &model.Post{
-		Message: message.String(),
+		Message: message,
 		UserId:  p.botUserID,
 	}
 
 	if len(configMessage.AttachmentMessage) > 0 || len(actionButtons) > 0 {
-		tmpAtch, _ := template.New("AttachmentResponse").Parse(strings.Join(configMessage.AttachmentMessage, "\n"))
-		var attachMessage bytes.Buffer
-		err := tmpAtch.Execute(&attachMessage, messageTemplate)
-		if err != nil {
-			p.API.LogError(
-				"Failed to execute message template",
-				"err", err.Error(),
-			)
-		}
-
 		sa1 := &model.SlackAttachment{
-			Text: attachMessage.String(),
+			Text: attachMessage,
 		}
 
 		if len(actionButtons) > 0 {
@@ -166,7 +190,7 @@ func (p *Plugin) renderWelcomeMessage(messageTemplate MessageTemplate, configMes
 		}
 	}
 
-	return post
+	return post, nil
 }
 
 func (p *Plugin) processWelcomeMessage(messageTemplate MessageTemplate, configMessage ConfigMessage) {
@@ -179,7 +203,16 @@ func (p *Plugin) processWelcomeMessage(messageTemplate MessageTemplate, configMe
 
 	p.runAutomaticActions(messageTemplate, configMessage)
 
-	post := p.renderWelcomeMessage(messageTemplate, configMessage)
+	post, err := p.renderWelcomeMessage(messageTemplate, configMessage)
+	if err != nil {
+		p.API.LogError(
+			"Failed to render welcome message",
+			"user_id", messageTemplate.User.Id,
+			"team_id", messageTemplate.Team.Id,
+			"err", err.Error(),
+		)
+		return
+	}
 	post.ChannelId = messageTemplate.DirectMessage.Id
 
 	if _, err := p.API.CreatePost(post); err != nil {
@@ -210,12 +243,61 @@ func (p *Plugin) runAutomaticActions(messageTemplate MessageTemplate, configMess
 	}
 }
 
+func (p *Plugin) renderGlobalWelcomeMessage(messageTemplate MessageTemplate, configMessage ConfigMessage) (*model.Post, error) {
+	message, err := renderTemplate(templateNameResponse, configMessage.GlobalWelcomeMessage, messageTemplate)
+	if err != nil {
+		return nil, err
+	}
+
+	return &model.Post{
+		Message: message,
+		UserId:  p.botUserID,
+	}, nil
+}
+
+func (p *Plugin) previewGlobalWelcomeMessage(args *model.CommandArgs, configMessage ConfigMessage) error {
+	user, appErr := p.API.GetUser(args.UserId)
+	if appErr != nil {
+		return errors.Wrap(appErr, "failed to query user")
+	}
+
+	messageTemplate, err := p.newGlobalMessageTemplate(user)
+	if err != nil {
+		return err
+	}
+
+	post, err := p.renderGlobalWelcomeMessage(*messageTemplate, configMessage)
+	if err != nil {
+		return err
+	}
+	post.ChannelId = args.ChannelId
+	_ = p.API.SendEphemeralPost(args.UserId, post)
+
+	return nil
+}
+
+func (p *Plugin) processGlobalWelcomeMessage(messageTemplate MessageTemplate, configMessage ConfigMessage) {
+	post, err := p.renderGlobalWelcomeMessage(messageTemplate, configMessage)
+	if err != nil {
+		p.API.LogError("Failed to render global welcome message", "user_id", messageTemplate.User.Id, "err", err.Error())
+		return
+	}
+
+	time.Sleep(time.Second * time.Duration(configMessage.DelayInSeconds))
+
+	post.ChannelId = messageTemplate.DirectMessage.Id
+
+	if _, appErr := p.API.CreatePost(post); appErr != nil {
+		p.API.LogError("We could not create the global welcome post", "user_id", messageTemplate.User.Id, "err", appErr.Error())
+	}
+}
+
 func (p *Plugin) processActionMessage(messageTemplate MessageTemplate, action *Action, configMessageAction ConfigMessageAction) {
 	for _, channelName := range configMessageAction.ChannelsAddedTo {
 		p.joinChannel(action, channelName)
 	}
 
-	tmpMsg, _ := template.New("Response").Parse(strings.Join(configMessageAction.ActionSuccessfulMessage, "\n"))
+	tmpMsg, _ := template.New(templateNameResponse).Parse(strings.Join(configMessageAction.ActionSuccessfulMessage, "\n"))
 	var message bytes.Buffer
 	err := tmpMsg.Execute(&message, messageTemplate)
 	if err != nil {
@@ -242,34 +324,68 @@ func (p *Plugin) processActionMessage(messageTemplate MessageTemplate, action *A
 
 func (p *Plugin) joinChannel(action *Action, channelName string) {
 	if channelName == "*" {
-		page := defaultPage
-		for {
-			channels, err := p.client.Channel.ListPublicChannelsForTeam(action.Context.TeamID, page, defaultPerPage)
-			if err != nil {
-				p.client.Log.Error("Failed to get all the public channels for the team", "team_id", action.Context.TeamID, "error", err.Error())
-				return
-			}
+		p.joinAllPublicChannels(action)
+		return
+	}
 
-			if len(channels) == 0 {
-				break
-			}
+	channel, err := p.API.GetChannelByName(action.Context.TeamID, channelName, false)
+	if err != nil {
+		p.API.LogError("failed to get channel, continuing to the next channel", "channel_name", channelName, "user_id", action.Context.UserID)
+		return
+	}
 
-			for _, channel := range channels {
-				if _, err := p.client.Channel.AddMember(channel.Id, action.Context.UserID); err != nil {
-					p.client.Log.Error("Couldn't add user to the channel, continuing to next channel", "user_id", action.Context.UserID, "channel_id", channel.Id, "error", err.Error())
-					continue
-				}
-			}
-			page++
+	p.addUserToChannel(action, channel)
+}
+
+func (p *Plugin) joinAllPublicChannels(action *Action) {
+	for page := defaultPage; ; page++ {
+		channels, appErr := p.API.GetPublicChannelsForTeam(action.Context.TeamID, page, defaultPerPage)
+		if appErr != nil {
+			p.API.LogError("Failed to get all the public channels for the team", "team_id", action.Context.TeamID, "error", appErr.Error())
+			return
 		}
-	} else {
-		if channel, err := p.client.Channel.GetByName(action.Context.TeamID, channelName, false); err == nil {
-			if _, err = p.client.Channel.AddMember(channel.Id, action.Context.UserID); err != nil {
-				p.client.Log.Error("Couldn't add user to the channel, continuing to next channel", "user_id", action.Context.UserID, "channel_id", channel.Id, "error", err.Error())
-				return
-			}
-		} else {
-			p.client.Log.Error("Failed to get channel, continuing to the next channel", "channel_name", channelName, "user_id", action.Context.UserID, "error", err.Error())
+
+		if len(channels) == 0 {
+			return
+		}
+
+		for _, channel := range channels {
+			p.addUserToChannel(action, channel)
 		}
 	}
+}
+
+func (p *Plugin) addUserToChannel(action *Action, channel *model.Channel) {
+	// Channel welcomes are only supported for open channels — skip the add
+	// entirely so auto-join config cannot accidentally welcome users into
+	// private, direct, or group channels regardless of KV store contents.
+	if channel.Type != model.ChannelTypeOpen {
+		return
+	}
+
+	if _, err := p.API.AddChannelMember(channel.Id, action.Context.UserID); err != nil {
+		p.API.LogError("Couldn't add user to the channel, continuing to next channel", "user_id", action.Context.UserID, "channel_id", channel.Id)
+		return
+	}
+
+	// UserHasJoinedChannel does not fire when a plugin calls AddChannelMember —
+	// Mattermost skips re-triggering the calling plugin's own hooks to prevent
+	// infinite loops. Send the channel welcome ephemeral directly here instead.
+	// UserHasJoinedChannel still handles external adds (admin or user self-join).
+	welcomeKey := fmt.Sprintf("%s%s", welcomebotChannelWelcomeKey, channel.Id)
+	data, appErr := p.API.KVGet(welcomeKey)
+	if appErr != nil || data == nil {
+		return
+	}
+
+	userID := action.Context.UserID
+	post := &model.Post{
+		UserId:    p.botUserID,
+		ChannelId: channel.Id,
+		Message:   string(data),
+	}
+	go func() {
+		time.Sleep(p.getChannelWelcomeAutoJoinDelay())
+		_ = p.API.SendEphemeralPost(userID, post)
+	}()
 }
